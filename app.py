@@ -73,11 +73,17 @@ def weekly_menu_text():
 
 def prices_text():
     # Ashish's quick-reply text for 2, with sample prices filled in
-    # where we have them; catering / delivery still blank for him to fill.
+    # where we have them. Catering Sabji trays + minimum are real (CAD,
+    # given 2026-11-28). Roti / Rice / Dessert tray prices are SAMPLE
+    # numbers only, as Ashish asked — replace with real ones.
     return ("Regular Tiffin: $12 per tiffin / $55 per week\n"
             "Monthly Plan: $180 / month (Lunch Only), $320 / month (Lunch + Dinner)\n"
-            "Catering: starting at $__ per person (minimum __ guests)\n"
-            "Delivery: [free / $__ within ___ area]")
+            "Catering — Minimum order value: 150 CAD\n"
+            "Sabji Trays: Small 30 CAD, Medium 45 CAD, Large 55 CAD\n"
+            "Roti Trays (sample): Small 20 CAD, Medium 30 CAD, Large 40 CAD\n"
+            "Rice Trays (sample): Small 25 CAD, Medium 35 CAD, Large 45 CAD\n"
+            "Dessert Trays (sample): Small 30 CAD, Medium 45 CAD, Large 60 CAD\n"
+            "Delivery: Bowmanville 5 CAD, Courtice 15 CAD, Whitby 25 CAD")
 
 
 def customization_text():
@@ -87,8 +93,10 @@ def customization_text():
 
 
 def hours_text():
-    return ("We're open Monday to Friday. Orders close by [time] the day before. "
-            "Delivery/pickup: [time window]. Catering requests need at least [__ days] notice.")
+    return ("We're open Monday to Friday, 9 AM to 5 PM. "
+            "Orders must be placed before 12:30 PM everyday. "
+            "Delivery: 5 PM - 8 PM. Saturdays are closed for regular orders. "
+            "Catering requests need at least 5 days notice.")
 
 
 def order_text():
