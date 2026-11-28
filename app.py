@@ -9,10 +9,24 @@ Twilio WhatsApp webhook for Saumya's Kitchen (Ashish's tiffin business).
 - Greeting + numbered menu (1-7) added 2026-11-28 per Ashish:
   any greeting / unrecognised message gets the Saumya's Kitchen
   welcome message; 1-7 reply with that section.
+- Call Back auto-log (2026-11-28): when a customer replies 6, the bot
+  asks one question at a time — name, then phone, then preferred time —
+  so each reply maps to exactly one sheet column and extra words can't
+  break the mapping. The phone reply is scanned for a number; the name
+  and time replies are taken as-is. The completed request is logged to
+  the Google Sheet "Saumya Kitchen Call Back Log" with Status Pending
+  via a Google Service Account. Set GOOGLE_SERVICE_ACCOUNT_JSON in
+  Render env vars (the service account JSON) and share the sheet with
+  that service account as Editor. If those env vars are not set, the bot
+  still replies normally and just skips logging — it never crashes.
+  "6 <details>" in one message is still supported as a shortcut.
 """
 from flask import Flask, request, Response
 from xml.sax.saxutils import escape
+from datetime import datetime
+import json
 import os
+import re
 
 app = Flask(__name__)
 
@@ -43,21 +57,163 @@ MENU = [
      "Baingan bharta, dal, 4 roti, rice"),
     ("Friday", "Kadhi pakoda, aloo beans, 4 roti, rice, salad",
      "Malai kofta, dal, 4 roti, rice — Gulab jamun with dinner"),
-    ("Saturday", "Pav bhaji, pulao, salad",
-     "Veg biryani, raita, dal"),
+    ("Saturday", "Closed for regular orders", "Closed for regular orders"),
     ("Sunday", "Closed / No tiffin", "Closed / No tiffin"),
 ]
 
 PRICING = [
     ("Single Tiffin (Trial)", "$12 / meal",
      "One lunch or dinner tiffin, roti, sabzi, dal, rice"),
-    ("Weekly Plan", "$55 / week", "Lunch only, Mon–Sat"),
-    ("Lunch Only — Monthly", "$180 / month", "Lunch Mon–Sat, 26 tiffins"),
+    ("Weekly Plan", "$55 / week", "Lunch only, Mon–Fri"),
+    ("Lunch Only — Monthly", "$180 / month", "Lunch Mon–Fri"),
     ("Lunch + Dinner — Monthly", "$320 / month",
-     "Lunch + dinner Mon–Sat, best value"),
+     "Lunch + dinner Mon–Fri, best value"),
 ]
 
 FALLBACK = GREETING
+
+# --- Google Sheets call-back logging -------------------------------------
+# Sheet created 2026-11-28: "Saumya Kitchen Call Back Log"
+# https://docs.google.com/spreadsheets/d/1MFOkBHC_aeUP2IqFMIH_YrTzLvk-sritRRx9GPusTvg/edit
+# Headers (Sheet1!A1:H1): Date Received, Customer Name, Phone,
+# Preferred Call Time, What They Asked About, Status, Called Back On, Notes
+GOOGLE_SHEET_ID = os.environ.get(
+    "GOOGLE_SHEET_ID", "1MFOkBHC_aeUP2IqFMIH_YrTzLvk-sritRRx9GPusTvg")
+_sheets_client = None
+_sheets_tried = False
+
+# In-memory pending call-back state: From number -> {"stage": "name"/"phone"/"time",
+# "name": str, "phone": str}. Step-by-step so each reply maps to exactly
+# one sheet column — no free-text comma parsing. Works while the Render
+# instance stays awake; if it sleeps/restarts, the customer just sends 6
+# again. Never blocks a reply.
+PENDING_CALLBACK = {}
+
+
+def clean_name(raw):
+    """Strip 'my name is', 'I am', 'Hi' etc. so 'Hi my name is John Smith'
+    becomes 'John Smith'."""
+    s = (raw or "").strip()
+    low = s.lower()
+    for prefix in ("hi my name is", "hello my name is", "hey my name is",
+                   "my name is", "hi i'm", "hello i'm", "i'm", "hi i am",
+                   "hello i am", "i am", "this is", "name is"):
+        if low.startswith(prefix):
+            s = s[len(prefix):].strip()
+            low = s.lower()
+            break
+    s = re.sub(r"^(hi|hello|hey)[, ]+", "", s, flags=re.I)
+    return s.strip(" .")
+
+
+def extract_phone(raw, fallback=""):
+    """Pull a phone number out of free text, e.g. 'My number is 416-555-1234'
+    -> '416-555-1234'. Falls back to the WhatsApp number Twilio gives us."""
+    m = re.search(r"\+?1?[\s\-.]?\(?\d{3}\)?[\s\-.]\d{3}[\s\-.]\d{4}", raw or "")
+    if m:
+        return m.group(0).strip()
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) >= 10:
+        return digits[-10:]
+    return fallback
+
+
+def _get_sheets_client():
+    global _sheets_client, _sheets_tried
+    if _sheets_client is not None:
+        return _sheets_client
+    if _sheets_tried:
+        return None
+    _sheets_tried = True
+    try:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        info_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+        info_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        if info_json:
+            info = json.loads(info_json)
+            creds = Credentials.from_service_account_info(info, scopes=scopes)
+        elif info_file and os.path.exists(info_file):
+            creds = Credentials.from_service_account_file(info_file, scopes=scopes)
+        else:
+            return None
+        _sheets_client = gspread.authorize(creds)
+        return _sheets_client
+    except Exception as e:
+        print(f"[sheets] could not init Google Sheets client: {e}", flush=True)
+        return None
+
+
+def log_callback_to_sheet(name, phone, preferred_time, details, from_number):
+    """Append one call-back row. Returns True if logged, False otherwise.
+    Never raises — a logging failure must never stop the WhatsApp reply."""
+    try:
+        client = _get_sheets_client()
+        if client is None:
+            return False
+        sheet = client.open_by_key(GOOGLE_SHEET_ID).sheet1
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        row = [now, name or "", phone or from_number or "",
+               preferred_time or "", details or "", "Pending", "", ""]
+        sheet.append_row(row, value_input_option="USER_ENTERED")
+        return True
+    except Exception as e:
+        print(f"[sheets] could not log call-back: {e}", flush=True)
+        return False
+
+
+def parse_labelled_details(raw, from_number):
+    """Parse a labelled reply, e.g. Adam's test:
+    Name : adam
+    Phone number : 6472847000
+    Preferred time to call back : 1 PM - 2PM
+    Returns (name, phone, preferred) or None if no labels found."""
+    if not raw or ":" not in raw:
+        return None
+    name = phone = preferred = ""
+    for line in (raw or "").splitlines():
+        if ":" not in line:
+            continue
+        label, value = line.split(":", 1)
+        label = label.strip().lower()
+        value = value.strip()
+        if not value:
+            continue
+        if label in ("name", "customer name", "your name"):
+            name = value
+        elif "phone" in label or "number" in label or "mobile" in label:
+            phone = extract_phone(value, "")
+        elif "preferred" in label or "call back" in label or "time" in label:
+            preferred = value
+    if name or phone:
+        return name, phone or from_number or "", preferred
+    return None
+
+
+def parse_callback_details(raw, from_number):
+    """Split 'Name, phone, time' (commas or new lines) into fields.
+    Phone defaults to the WhatsApp number Twilio gives us."""
+    parts = [p.strip() for p in re.split(r"[,\n]", raw or "") if p.strip()]
+    # Drop a leading "6" if present, e.g. "6 John, 416..., tomorrow 10am"
+    if parts and parts[0].strip("️⃣. ):-") == "6":
+        parts = parts[1:]
+    name = parts[0] if len(parts) > 0 else ""
+    phone = from_number or ""
+    preferred = ""
+    if len(parts) > 2:
+        preferred = parts[2]
+        # if part 2 looks like a phone number, treat it as phone instead
+        if re.search(r"\d{3,}", parts[1]):
+            phone = parts[1]
+    elif len(parts) == 2:
+        # second part is either a phone number or a preferred time
+        if re.search(r"\d{3,}", parts[1]):
+            phone = parts[1]
+        else:
+            preferred = parts[1]
+    return name, phone, preferred, raw
+
 
 
 def weekly_menu_text():
@@ -105,14 +261,83 @@ def order_text():
 
 
 def callback_text():
-    return ("Please send your name, phone number and preferred time for a call back, "
-            "and we'll reach out soon!")
+    return "Sure! What's your name?"
 
 
 def book_text():
     return ("To confirm your booking, please send: your name, order type (tiffin/catering), "
             "dates, quantity and address. We'll reply with a confirmation and payment details. "
             "A booking is confirmed once payment is received.")
+
+
+def handle_message(text, from_number):
+    """Route one WhatsApp message, handling the 6 call-back flow first.
+    Step-by-step: 6 -> ask name -> ask phone -> ask time -> log.
+    Each reply maps to exactly one sheet column, so extra words can't
+    break the mapping. A phone number is pulled out of the phone reply
+    with a regex; the name and time replies are taken as-is.
+    Returns the reply text."""
+    raw = (text or "").strip()
+    t = raw.lower()
+    sender = from_number or ""
+    # Labelled reply in one message — "Name: adam / Phone number: 647... /
+    # Preferred time to call back: 1 PM - 2PM" — log it straight away,
+    # whether or not we're mid step-by-step flow. This is the format
+    # Adam used in the 2026-11-28 live test.
+    labelled = parse_labelled_details(raw, sender)
+    if labelled:
+        PENDING_CALLBACK.pop(sender, None)
+        name, phone, preferred = labelled
+        logged = log_callback_to_sheet(name, phone, preferred,
+                                       "Call back request", sender)
+        if logged:
+            return ("Thank you! We've logged your call back request and will "
+                    f"call you back {preferred or 'at your preferred time'}.")
+        return ("Thank you! We've noted your call back request. "
+                f"We'll call you back {preferred or 'at your preferred time'}.")
+    # Customer sends a menu number / greeting mid-flow — cancel the flow
+    if sender in PENDING_CALLBACK:
+        if t[:1] in ("1", "2", "3", "4", "5", "7") or t in ("hi", "hello", "hey", "menu"):
+            PENDING_CALLBACK.pop(sender, None)
+            return answer_for(text)
+        state = PENDING_CALLBACK[sender]
+        if state["stage"] == "name":
+            state["name"] = clean_name(raw)
+            state["stage"] = "phone"
+            first = clean_name(raw).split()[0] if clean_name(raw).split() else ""
+            return (f"Thanks {first}! What's the best phone number to reach "
+                    "you on? Just reply with the number.")
+        if state["stage"] == "phone":
+            state["phone"] = extract_phone(raw, sender)
+            state["stage"] = "time"
+            return "And what's the best time to call you? For example, tomorrow 10am."
+        if state["stage"] == "time":
+            PENDING_CALLBACK.pop(sender, None)
+            preferred = raw
+            logged = log_callback_to_sheet(
+                state.get("name", ""), state.get("phone", sender) or sender,
+                preferred, "Call back request", sender)
+            if logged:
+                return ("Thank you! We've logged your call back request and will "
+                        f"call you back {preferred}.")
+            return ("Thank you! We've noted your call back request. "
+                    f"We'll call you back {preferred}.")
+    # Start of the flow: "6" alone, or "6" + details in one message
+    if t[:1] == "6":
+        rest = t[1:].strip("️⃣. ):-")
+        if len(rest) > 3:
+            # Shortcut: "6 John, 416-555-1234, tomorrow 10am" — still supported
+            name, phone, preferred, _details = parse_callback_details(raw, sender)
+            logged = log_callback_to_sheet(name, phone, preferred,
+                                           "Call back request", sender)
+            if logged:
+                return ("Thank you! We've logged your call back request and will "
+                        "call you back at your preferred time.")
+            return ("Thank you! We've noted your call back request. "
+                    "We'll call you back at your preferred time.")
+        PENDING_CALLBACK[sender] = {"stage": "name", "name": "", "phone": ""}
+        return callback_text()
+    return answer_for(text)
 
 
 def answer_for(text):
@@ -155,15 +380,18 @@ def answer_for(text):
         return prices_text()
     if any(k in t for k in ["custom", "spice", "spicy", "dietary", "jain", "allergy", "swap"]):
         return customization_text()
+    # Call back BEFORE hours: "preferred time to call back" contains the
+    # word "time", which used to wrongly return the hours reply (Adam test,
+    # 2026-11-28 — bot replied with hours instead of logging the call back).
+    if any(k in t for k in ["call back", "callback", "call me", "phone call", "preferred time"]):
+        return callback_text()
     if any(k in t for k in ["hours", "open", "timing", "time", "when are you", "delivery time"]):
         return hours_text()
-    if any(k in t for k in ["call back", "callback", "call me", "phone call"]):
-        return callback_text()
     if any(k in t for k in ["book", "reserve", "booking"]):
         return book_text()
     if any(k in t for k in ["deliver", "delivery", "area", "location"]):
-        return ("Yes — sample answer: we deliver in our local area. "
-                "Delivery is included on monthly plans; a small fee applies to single tiffins.")
+        return ("Delivery: Bowmanville 5 CAD, Courtice 15 CAD, Whitby 25 CAD. "
+                "Delivery window: 5 PM - 8 PM.")
     if any(k in t for k in ["order", "start", "subscribe", "payment", "pay"]):
         return order_text()
     return GREETING
@@ -179,13 +407,15 @@ def twiml(message):
 @app.route("/whatsapp", methods=["POST"])
 def whatsapp():
     body = request.form.get("Body", "")
-    return twiml(answer_for(body))
+    sender = request.form.get("From", "")
+    return twiml(handle_message(body, sender))
 
 
 @app.route("/reply_whatsapp", methods=["POST"])
 def reply_whatsapp():
     body = request.form.get("Body", "")
-    return twiml(answer_for(body))
+    sender = request.form.get("From", "")
+    return twiml(handle_message(body, sender))
 
 
 @app.route("/health", methods=["GET"])
