@@ -61,51 +61,50 @@ FALLBACK = GREETING
 
 
 def weekly_menu_text():
-    lines = ["Menu for this week (sample):"]
-    for day, lunch, dinner in MENU:
+    # Ashish's quick-reply text for 1: Mon-Fri menu, then Reply 5 / 3.
+    # MENU is still sample data — swap for the real menu when he sends it.
+    # Showing Mon-Fri only here, per his 1 text; Sat was in the sample.
+    lines = ["Here's this week's menu (Mon–Fri):"]
+    for day, lunch, dinner in MENU[:5]:
         lines.append(f"{day} — Lunch: {lunch}; Dinner: {dinner}")
+    lines.append("Reply 5 to order or 3 to customize!")
     return "\n".join(lines)
 
 
 def prices_text():
-    lines = ["Tiffin prices (sample):"]
-    for name, price, desc in PRICING:
-        lines.append(f"{name} — {price} ({desc})")
-    return "\n".join(lines)
+    # Ashish's quick-reply text for 2, with sample prices filled in
+    # where we have them; catering / delivery still blank for him to fill.
+    return ("Regular Tiffin: $12 per tiffin / $55 per week\n"
+            "Monthly Plan: $180 / month (Lunch Only), $320 / month (Lunch + Dinner)\n"
+            "Catering: starting at $__ per person (minimum __ guests)\n"
+            "Delivery: [free / $__ within ___ area]")
 
 
 def customization_text():
-    return ("Menu Customizations — Saumya's Kitchen:\n"
-            "Tell us your spice level (mild / medium / spicy), any dietary needs "
-            "(e.g. no onion-garlic, Jain, gluten-free, allergies), and any swaps "
-            "you'd like. Just reply here with the details and we'll confirm what we can do.")
+    return ("We're happy to adjust! Please tell us: spice level, allergies or foods "
+            "to avoid (e.g., no onion/garlic), portion size, and any other requests. "
+            "We'll confirm what we can accommodate.")
 
 
 def hours_text():
-    return ("Hours of Operation — Saumya's Kitchen:\n"
-            "We're open Mon–Sat for lunch and dinner tiffins, and closed on Sundays / No tiffin. "
-            "Delivery times are confirmed when you order — reply 5 to place an order, "
-            "or 6 to request a call back.")
+    return ("We're open Monday to Friday. Orders close by [time] the day before. "
+            "Delivery/pickup: [time window]. Catering requests need at least [__ days] notice.")
 
 
 def order_text():
-    return ("Place an Order — Saumya's Kitchen:\n"
-            "Reply here with: 1) your plan (Single / Weekly / Monthly Lunch Only / "
-            "Monthly Lunch + Dinner), 2) your start date, 3) lunch, dinner or both. "
-            "We'll confirm your tiffin.")
+    return ("Please reply with: 1) Regular tiffin or catering? 2) Start date or event date "
+            "3) Number of tiffins/guests 4) Delivery address or pickup 5) Any dietary needs")
 
 
 def callback_text():
-    return ("Request a Call Back — Saumya's Kitchen:\n"
-            "Reply here with your name, your phone number, and the best time to call you. "
-            "We'll call you back as soon as we can.")
+    return ("Please send your name, phone number and preferred time for a call back, "
+            "and we'll reach out soon!")
 
 
 def book_text():
-    return ("Book Your Order — Saumya's Kitchen:\n"
-            "Reply here with: 1) tiffin or catering, 2) the date you want it for, "
-            "3) your plan and how many people / tiffins. "
-            "We'll confirm your booking and hold your date.")
+    return ("To confirm your booking, please send: your name, order type (tiffin/catering), "
+            "dates, quantity and address. We'll reply with a confirmation and payment details. "
+            "A booking is confirmed once payment is received.")
 
 
 def answer_for(text):
