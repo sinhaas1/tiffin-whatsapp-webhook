@@ -261,7 +261,11 @@ def order_text():
 
 
 def callback_text():
-    return "Sure! What's your name?"
+    return ("Please send your details in one message, like this:\n"
+            "Name: Alex\n"
+            "Phone number: 4683430809\n"
+            "Preferred time: tomorrow 10am\n"
+            "Or just reply with your name first and I'll ask you the rest one by one.")
 
 
 def book_text():
@@ -295,16 +299,34 @@ def handle_message(text, from_number):
                     f"call you back {preferred or 'at your preferred time'}.")
         return ("Thank you! We've noted your call back request. "
                 f"We'll call you back {preferred or 'at your preferred time'}.")
-    # Customer sends a menu number / greeting mid-flow — cancel the flow
+    # Phone-only recovery (Alex bug, 2026-11-29 00:19 EST): if Render
+    # restarts/sleeps, the in-memory pending flow is wiped, and a phone
+    # number on its own used to fall through to the greeting. Now, a
+    # 10-digit number with no pending flow starts a recovered flow:
+    # save the phone, ask for the name, then the time.
+    digits_only = re.sub(r"\D", "", raw)
+    if sender not in PENDING_CALLBACK and len(digits_only) >= 10 and len(raw) <= 20:
+        PENDING_CALLBACK[sender] = {"stage": "name", "name": "",
+                                    "phone": digits_only[-10:]}
+        return "Thanks! What's your name?"
+    # Customer sends a menu number / greeting mid-flow — cancel the flow.
+    # Only a message that IS just a menu number cancels it — a phone
+    # number starting with 4, 5, etc. must NOT cancel it (Alex bug:
+    # 4683430809 starts with 4 and used to cancel the flow).
     if sender in PENDING_CALLBACK:
-        if t[:1] in ("1", "2", "3", "4", "5", "7") or t in ("hi", "hello", "hey", "menu"):
+        if t.strip() in ("1", "2", "3", "4", "5", "7", "hi", "hello", "hey", "menu"):
             PENDING_CALLBACK.pop(sender, None)
             return answer_for(text)
         state = PENDING_CALLBACK[sender]
         if state["stage"] == "name":
             state["name"] = clean_name(raw)
-            state["stage"] = "phone"
             first = clean_name(raw).split()[0] if clean_name(raw).split() else ""
+            # Recovery case: phone was already saved before the restart,
+            # so skip asking for it again and go straight to the time.
+            if state.get("phone"):
+                state["stage"] = "time"
+                return "And what's the best time to call you? For example, tomorrow 10am."
+            state["stage"] = "phone"
             return (f"Thanks {first}! What's the best phone number to reach "
                     "you on? Just reply with the number.")
         if state["stage"] == "phone":
@@ -394,6 +416,10 @@ def answer_for(text):
                 "Delivery window: 5 PM - 8 PM.")
     if any(k in t for k in ["order", "start", "subscribe", "payment", "pay"]):
         return order_text()
+    # Safety net (Alex bug): a bare phone number must never return the
+    # greeting — it's almost certainly a call-back reply whose flow was lost.
+    if len(re.sub(r"\D", "", raw)) >= 10:
+        return callback_text()
     return GREETING
 
 
