@@ -21,7 +21,7 @@ Twilio WhatsApp webhook for Saumya's Kitchen (Ashish's tiffin business).
   still replies normally and just skips logging — it never crashes.
   "6 <details>" in one message is still supported as a shortcut.
 """
-from flask import Flask, request, Response, send_from_directory
+from flask import Flask, request, Response, send_from_directory, redirect
 from xml.sax.saxutils import escape
 from datetime import datetime
 import json
@@ -71,6 +71,13 @@ PRICING = [
 ]
 
 FALLBACK = GREETING
+
+# Negative scenario (Ashish, 2026-11-29, built locally 2026-11-29):
+# an out-of-range number such as 8, or any unrecognised free text, gets
+# the welcome menu again plus one line saying it wasn't recognised.
+# Greetings (hi/hello/empty) still get the plain GREETING, not this line.
+UNRECOGNISED = ("I didn't recognise that — please reply with a number "
+                 "from 1 to 7.\n\n" + GREETING)
 
 # --- Google Sheets call-back logging -------------------------------------
 # Sheet created 2026-11-28: "Saumya Kitchen Call Back Log"
@@ -268,6 +275,12 @@ def hours_text():
 
 
 def order_text():
+    if ORDER_FORM_URL:
+        return ("To place your order, please fill in this form:\n"
+                f"{ORDER_FORM_URL}\n"
+                "It takes a minute — your name, phone, order type, dates, "
+                "delivery details, spice level and any dietary needs. "
+                "We'll confirm your order once we've seen it.")
     return ("Please reply with: 1) Regular tiffin or catering? 2) Start date or event date "
             "3) Number of tiffins/guests 4) Delivery address or pickup 5) Any dietary needs")
 
@@ -281,6 +294,11 @@ def callback_text():
 
 
 def book_text():
+    if ORDER_FORM_URL:
+        return ("To reserve your tiffin or catering date, please fill in this form:\n"
+                f"{ORDER_FORM_URL}\n"
+                "We'll reply with a confirmation and payment details. "
+                "A booking is confirmed once payment is received.")
     return ("To confirm your booking, please send: your name, order type (tiffin/catering), "
             "dates, quantity and address. We'll reply with a confirmation and payment details. "
             "A booking is confirmed once payment is received.")
@@ -327,6 +345,15 @@ def handle_message(text, from_number):
     # 4683430809 starts with 4 and used to cancel the flow).
     if sender in PENDING_CALLBACK:
         if t.strip() in ("1", "2", "3", "4", "5", "7", "hi", "hello", "hey", "menu"):
+            PENDING_CALLBACK.pop(sender, None)
+            return answer_for(text)
+        # Mid-flow out-of-range number (e.g. 8): cancel the flow and
+        # return the negative-scenario reply instead of treating "8"
+        # as a name, phone number or time. Only short numbers count:
+        # a 10-digit phone number at the phone stage must NOT cancel
+        # the flow (Alex bug: 4683430809).
+        _stripped_num = t.strip("️⃣. ):-")
+        if re.fullmatch(r"[0-9]+", _stripped_num) and len(_stripped_num) <= 2:
             PENDING_CALLBACK.pop(sender, None)
             return answer_for(text)
         state = PENDING_CALLBACK[sender]
@@ -434,7 +461,10 @@ def answer_for(text):
     # greeting — it's almost certainly a call-back reply whose flow was lost.
     if len(re.sub(r"\D", "", raw)) >= 10:
         return callback_text()
-    return GREETING
+    # Anything reaching here is unrecognised (greetings and keywords were
+    # handled above, and an empty message returns GREETING earlier):
+    # a bare out-of-range number such as 8, or free text with no keyword.
+    return UNRECOGNISED
 
 
 def twiml(message):
@@ -503,6 +533,204 @@ def twiml_media(message, media_url):
         f"<Media>{escape(media_url)}</Media></Message></Response>",
         mimetype="text/xml",
     )
+
+
+# --- Owner orders page (MVP2 for option 5, 2026-11-29) ----------------------
+# The Orders Log lives in Google Sheets now (moved from Excel):
+# "Saumya's Kitchen Orders Log"
+# https://docs.google.com/spreadsheets/d/1lVJyX7QjjRMB8_S3go0Zp1zIxA2LkVCrlYqLidxzQfU/edit
+# The order form (Google Form, once created) feeds its responses into that
+# sheet. This page lists the orders grouped by date, and the owner changes
+# an order's Status here — the change is written back to the sheet.
+# Set ORDER_SHEET_ID and ORDER_FORM_URL in Render env vars, and share the
+# sheet with the service account (saumya-kitchen-bot@saumya-kitchen.
+# iam.gserviceaccount.com) as Editor, as for the Call Back Log.
+ORDER_SHEET_ID = os.environ.get(
+    "ORDER_SHEET_ID", "1lVJyX7QjjRMB8_S3go0Zp1zIxA2LkVCrlYqLidxzQfU")
+ORDER_FORM_URL = os.environ.get(
+    "ORDER_FORM_URL",
+    "https://docs.google.com/forms/d/e/1FAIpQLSehfLNq6oQ0TZe0sOf7roCoR0EtxBbw9IstuS5YWi87H_XMsQ/viewform").strip()
+ORDER_STATUSES = ["New", "Confirmed", "Completed", "Cancelled"]
+# Column N (1-based) in the Orders Log sheet is Order Status.
+ORDER_STATUS_COL = 14
+_orders_sheet = None
+
+
+def _get_orders_sheet():
+    global _orders_sheet
+    if _orders_sheet is not None:
+        return _orders_sheet
+    client = _get_sheets_client()
+    if client is None:
+        return None
+    try:
+        _orders_sheet = client.open_by_key(ORDER_SHEET_ID).sheet1
+        return _orders_sheet
+    except Exception as e:
+        print(f"[orders] could not open Orders Log sheet: {e}", flush=True)
+        return None
+
+
+def get_orders():
+    """Return (headers, rows) where each row is (sheet_row_number, [cells]).
+    Skips fully empty rows. Never raises."""
+    sheet = _get_orders_sheet()
+    if sheet is None:
+        return None, []
+    try:
+        values = sheet.get_all_values()
+    except Exception as e:
+        print(f"[orders] could not read Orders Log sheet: {e}", flush=True)
+        return None, []
+    if not values:
+        return [], []
+    headers = values[0]
+    rows = []
+    for i, row in enumerate(values[1:], start=2):
+        if any((c or "").strip() for c in row):
+            rows.append((i, row))
+    return headers, rows
+
+
+def render_orders_html(headers, rows, message=""):
+    """Pure HTML for the owner orders page. Rows are grouped by Order Date
+    (column A), newest first; each order has a Status dropdown that posts
+    back to /orders/status and updates the sheet."""
+    def esc(v):
+        return escape(v or "")
+
+    groups = {}
+    order = []
+    for num, row in rows:
+        raw_date = (row[0] if len(row) > 0 else "").strip() or "No date"
+        # Group by the calendar date. The Orders Log tab uses ISO
+        # timestamps ("2026-11-29 10:00"); a linked Google Form stamps
+        # "11/29/2026 17:52:00" instead — parse both.
+        date = raw_date
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%m/%d/%Y %H:%M:%S",
+                    "%m/%d/%Y %H:%M"):
+            try:
+                date = datetime.strptime(raw_date, fmt).strftime("%Y-%m-%d")
+                break
+            except ValueError:
+                continue
+        if date not in groups:
+            groups[date] = []
+            order.append(date)
+        groups[date].append((num, row))
+    # Newest date first (ISO dates sort lexicographically).
+    order.sort(reverse=True)
+
+    show = ["Customer Name", "Phone", "Order Type", "Plan / Items",
+            "End Date", "Quantity", "Start Date / Event Date",
+            "Delivery Area", "Delivery Address", "Spice Level",
+            "Dietary Needs", "Swaps / Customizations"]
+    # Header lookup is case-insensitive: the linked form's response tab
+    # writes its own headers ("Order type", "Plan / Items (catering
+    # only)"), which differ in case and suffixes from the canonical ones.
+    def _norm(s):
+        return re.sub(r"\s+", " ", (s or "").strip().lower())
+    idx = {}
+    for i, name in enumerate(headers):
+        n = _norm(name)
+        if n not in idx:
+            idx[n] = i
+    for want in show + ["Order Status", "Unit Price (CAD)",
+                        "Total Price (CAD)", "Amount Paid (CAD)",
+                        "Payment Status", "Notes"]:
+        n = _norm(want)
+        if n not in idx:
+            # Fall back to a prefix match, e.g. "plan / items
+            # (catering only)" for "plan / items".
+            for key, i in idx.items():
+                if key.startswith(n) or n.startswith(key):
+                    idx[n] = i
+                    break
+
+    parts = ["<!DOCTYPE html><html><head><meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+             "<title>Saumya's Kitchen — Orders</title><style>"
+             "body{font-family:Arial,sans-serif;margin:24px;color:#333;background:#fffbf0}"
+             "h1{color:#9e3e00}h2{color:#9e3e00;margin-top:28px}"
+             "table{border-collapse:collapse;width:100%;margin-bottom:8px}"
+             "th,td{border:1px solid #e8d6be;padding:8px;text-align:left;vertical-align:top}"
+             "th{background:#f7e8d0}select{padding:6px;font-size:15px}"
+             ".msg{background:#e6f4ea;padding:10px;margin-bottom:16px}"
+             ".empty{color:#666}</style></head><body>"
+             "<h1>Saumya's Kitchen — Orders</h1>"]
+    if message:
+        parts.append(f"<div class='msg'>{esc(message)}</div>")
+    if not rows:
+        parts.append("<p class='empty'>No orders yet. Orders from the order "
+                     "form will appear here.</p>")
+    for date in order:
+        parts.append(f"<h2>{esc(date)}</h2><table><tr>")
+        parts.append("<th>Status</th>")
+        for col in show:
+            parts.append(f"<th>{esc(col)}</th>")
+        parts.append("<th>Unit Price</th><th>Total</th><th>Paid</th>"
+                     "<th>Payment Status</th><th>Notes</th></tr>")
+        for num, row in groups[date]:
+            def cell(name):
+                i = idx.get(_norm(name))
+                return esc(row[i]) if i is not None and i < len(row) else ""
+            status = cell("Order Status") or "New"
+            parts.append("<tr><td><form method='post' action='/orders/status'>"
+                         f"<input type='hidden' name='row' value='{num}'>"
+                         "<select name='status' onchange='this.form.submit()'>")
+            for s in ORDER_STATUSES:
+                sel = " selected" if s == status else ""
+                parts.append(f"<option value='{s}'{sel}>{s}</option>")
+            parts.append("</select></form></td>")
+            for col in show:
+                parts.append(f"<td>{cell(col)}</td>")
+            parts.append(f"<td>{cell('Unit Price (CAD)')}</td>"
+                         f"<td>{cell('Total Price (CAD)')}</td>"
+                         f"<td>{cell('Amount Paid (CAD)')}</td>"
+                         f"<td>{cell('Payment Status')}</td>"
+                         f"<td>{cell('Notes')}</td></tr>")
+        parts.append("</table>")
+    parts.append("</body></html>")
+    return "".join(parts)
+
+
+@app.route("/orders", methods=["GET"])
+def orders_page():
+    headers, rows = get_orders()
+    if headers is None:
+        return Response(
+            "<h1>Saumya's Kitchen — Orders</h1>"
+            "<p>The Orders Log sheet could not be opened. Check that "
+            "GOOGLE_SERVICE_ACCOUNT_JSON and ORDER_SHEET_ID are set on "
+            "Render, and that the sheet is shared with the service account "
+            "as Editor.</p>",
+            mimetype="text/html", status=503)
+    msg = request.args.get("msg", "")
+    return Response(render_orders_html(headers, rows, msg),
+                    mimetype="text/html")
+
+
+@app.route("/orders/status", methods=["POST"])
+def orders_status():
+    try:
+        row = int(request.form.get("row", "0"))
+    except ValueError:
+        row = 0
+    status = (request.form.get("status", "") or "").strip()
+    if row < 2 or status not in ORDER_STATUSES:
+        return redirect("/orders?msg=" + "Invalid+status+update.", code=303)
+    sheet = _get_orders_sheet()
+    if sheet is None:
+        return redirect("/orders?msg=" + "Sheet+not+available.", code=303)
+    try:
+        sheet.update_cell(row, ORDER_STATUS_COL, status)
+        print(f"[orders] row {row} status -> {status}", flush=True)
+        return redirect("/orders?msg=" + f"Order+row+{row}+set+to+{status}.",
+                        code=303)
+    except Exception as e:
+        print(f"[orders] could not update status: {e}", flush=True)
+        return redirect("/orders?msg=" + "Could+not+update+the+sheet.",
+                        code=303)
 
 
 @app.route("/menu.png", methods=["GET"])
