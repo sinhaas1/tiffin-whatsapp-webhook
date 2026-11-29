@@ -131,6 +131,10 @@ def _get_sheets_client():
         info_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
         info_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
         scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        if not info_json and not (info_file and os.path.exists(info_file)):
+            print("[sheets] GOOGLE_SERVICE_ACCOUNT_JSON not set in this process, "
+                  "skipping Sheets logging", flush=True)
+            return None
         if info_json:
             info = json.loads(info_json)
             creds = Credentials.from_service_account_info(info, scopes=scopes)
@@ -151,6 +155,7 @@ def log_callback_to_sheet(name, phone, preferred_time, details, from_number):
     try:
         client = _get_sheets_client()
         if client is None:
+            print("[sheets] no Sheets client, could not log call-back", flush=True)
             return False
         sheet = client.open_by_key(GOOGLE_SHEET_ID).sheet1
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -161,6 +166,13 @@ def log_callback_to_sheet(name, phone, preferred_time, details, from_number):
     except Exception as e:
         print(f"[sheets] could not log call-back: {e}", flush=True)
         return False
+
+
+# Startup diagnostic (no secrets printed): shows in Render Logs at
+# "Running 'python3 app.py'" so we can see if the env vars reached the process.
+print(f"[sheets] startup: GOOGLE_SHEET_ID set={bool(GOOGLE_SHEET_ID)}, "
+      f"GOOGLE_SERVICE_ACCOUNT_JSON set={bool(os.environ.get('GOOGLE_SERVICE_ACCOUNT_JSON', '').strip())}",
+      flush=True)
 
 
 def parse_labelled_details(raw, from_number):
