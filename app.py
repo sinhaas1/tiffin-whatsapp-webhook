@@ -21,7 +21,7 @@ Twilio WhatsApp webhook for Saumya's Kitchen (Ashish's tiffin business).
   still replies normally and just skips logging — it never crashes.
   "6 <details>" in one message is still supported as a shortcut.
 """
-from flask import Flask, request, Response
+from flask import Flask, request, Response, send_from_directory
 from xml.sax.saxutils import escape
 from datetime import datetime
 import json
@@ -408,12 +408,14 @@ def answer_for(text):
     for day, lunch, dinner in MENU:
         if day.lower() in t:
             return f"{day} — Lunch: {lunch}; Dinner: {dinner}"
+    # Customizations BEFORE menu: "menu customizations" contains the word
+    # "menu" but is asking about spice / dietary / swaps, not the menu.
+    if any(k in t for k in ["custom", "spice", "spicy", "dietary", "jain", "allergy", "swap"]):
+        return customization_text()
     if any(k in t for k in ["menu", "today", "week", "lunch", "dinner", "food", "dish"]):
         return weekly_menu_text()
     if any(k in t for k in ["price", "pricing", "cost", "rate", "plan", "tiffin", "month"]):
         return prices_text()
-    if any(k in t for k in ["custom", "spice", "spicy", "dietary", "jain", "allergy", "swap"]):
-        return customization_text()
     # Call back BEFORE hours: "preferred time to call back" contains the
     # word "time", which used to wrongly return the hours reply (Adam test,
     # 2026-11-28 — bot replied with hours instead of logging the call back).
@@ -442,10 +444,79 @@ def twiml(message):
     )
 
 
+# --- Weekly menu image (MVP2, 2026-11-29) ----------------------------------
+# When a customer asks for the week's menu, the bot sends menu.png as a
+# WhatsApp image (TwiML <Media>) instead of the text menu. menu.png lives
+# in the repo root next to app.py and is served at /menu.png; regenerate it
+# with make_menu_image.py after editing MENU above. To host the image
+# elsewhere, set MENU_IMAGE_URL to its full https URL — the bot will use
+# that instead of its own /menu.png.
+MENU_IMAGE_FILE = "menu.png"
+MENU_IMAGE_URL = os.environ.get("MENU_IMAGE_URL", "").strip()
+MENU_CAPTION = ("Here's this week's menu from Saumya's Kitchen! "
+                "Reply 5 to order or 3 to customize.")
+
+
+def menu_image_url():
+    if MENU_IMAGE_URL:
+        return MENU_IMAGE_URL
+    # request.host_url is the public Render URL in production
+    # (https://tiffin-whatsapp-webhook-1.onrender.com/) and the local
+    # address when testing — Twilio fetches the image from this URL.
+    return request.host_url.rstrip("/") + "/" + MENU_IMAGE_FILE
+
+
+def is_menu_request(text, from_number):
+    """True when the message asks for the week's menu (option 1 or a menu
+    keyword). Never true mid call-back flow, or for a time/phone reply."""
+    if from_number in PENDING_CALLBACK:
+        return False
+    raw = (text or "").strip()
+    t = raw.lower()
+    if not t:
+        return False
+    # A time reply ("today 4.30 pm", "tomorrow 10am") or a phone number
+    # must never be treated as a menu request.
+    if re.search(r"\b\d{1,2}(:|\.)\d{2}\s*[ap]m\b", t) or "am" in t.split() or "pm" in t.split():
+        return False
+    if len(re.sub(r"\D", "", raw)) >= 10:
+        return False
+    # Other options win over the word "menu" (e.g. "menu customizations").
+    if any(k in t for k in ["custom", "spice", "price", "pricing", "cost",
+                            "hour", "open", "order", "book", "call back",
+                            "callback", "call me"]):
+        return False
+    if t[:1] == "1":
+        rest = t[1:].strip("️⃣. ):-")
+        if rest == "" or rest.startswith("menu"):
+            return True
+    if t in ("menu", "weekly menu", "week menu", "this week's menu",
+             "show menu", "menu please", "see menu", "this week"):
+        return True
+    return any(k in t for k in ["menu", "week", "lunch", "dinner", "food", "dish"])
+
+
+def twiml_media(message, media_url):
+    return Response(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<Response><Message><Body>{escape(message)}</Body>"
+        f"<Media>{escape(media_url)}</Media></Message></Response>",
+        mimetype="text/xml",
+    )
+
+
+@app.route("/menu.png", methods=["GET"])
+def menu_image():
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)),
+                               MENU_IMAGE_FILE, mimetype="image/png")
+
+
 @app.route("/whatsapp", methods=["POST"])
 def whatsapp():
     body = request.form.get("Body", "")
     sender = request.form.get("From", "")
+    if is_menu_request(body, sender):
+        return twiml_media(MENU_CAPTION, menu_image_url())
     return twiml(handle_message(body, sender))
 
 
@@ -453,6 +524,8 @@ def whatsapp():
 def reply_whatsapp():
     body = request.form.get("Body", "")
     sender = request.form.get("From", "")
+    if is_menu_request(body, sender):
+        return twiml_media(MENU_CAPTION, menu_image_url())
     return twiml(handle_message(body, sender))
 
 
